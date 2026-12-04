@@ -28,3 +28,4 @@ docs/testing/artifacts/
 Thumbs.db
 .vscode/
 .idea/
+.neon

@@ -1,0 +1,119 @@
+# 03 — HASSP v1 normative protocol
+
+MUST/SHALL denote mandatory prototype requirements; SHOULD denotes preferred behavior with documented deviation. No new global cookie attributes or encryption algorithm. Protocol version `HASSP1` / integer `1`. All example values are placeholders, never real credentials.
+
+## 1. Credentials, IDs and cryptography
+
+| Item | Wire / storage | Lifetime / role |
+|---|---|---|
+| AT | `HASSP1.A.` + base64url(32 CSPRNG bytes) | Access only, up to 120s, current generation |
+| RT | `HASSP1.R.` + base64url(32 CSPRNG bytes) | Recovery/renewal/control only; expires no later than hard expiry; dormant eligibility also limited by recovery deadline |
+| SID | random UUIDv4 | Current generation ID exposed as nonsecret metadata |
+| Family ID | random UUIDv4 | Stable until original hard expiry; server-only except masked monitor |
+| Credential ID | random UUIDv4, distinct per AT/RT | Nonsecret binding in signed proof, never authorization alone |
+| Device key | ECDSA P-256, independent browser non-exportable private key; JWK public key | Registered browser instance, survives normal recovery |
+| Session key | independent ECDSA P-256 keypair per generation | New on initial login and every full regeneration, retained on AT-only renewal |
+| WebAuthn credential | library-managed public key/credential ID; authenticator-held private key | User verification with UV required, retained until enrollment revocation |
+| Challenge | 32 random bytes, base64url, hashed at rest | Single-use, 30s default; exact purpose and context |
+| Request ID | crypto.randomUUID() | Unique per signed proof, anti-replay |
+
+Use Web Crypto for client SHA-256, ECDSA and randomness; Node crypto on server (`randomBytes`, SHA-256, `verify` with `dsaEncoding: 'ieee-p1363'`); Argon2id password hashing with vetted library and measured parameters (starting candidate 64 MiB, t=3, p=1, calibrate for demo resources). Use SHA-256 of complete ASCII token string, 32-byte BYTEA, indexed unique; high entropy makes a separate slow password hash unnecessary for tokens. Check token canonical prefix/type and exact base64url canonical decoding length (43 chars for 32 bytes, no padding). Never trim/accept alternate representations. Store no raw token. Use constant-time comparison of fixed-length secrets where comparisons are needed; never implement ECDSA or hashing yourself.
+
+Public JWK allowlist `kty=EC`, `crv=P-256`, x/y canonical 32-byte coordinates; reject private `d`, malformed, unsupported curve, invalid points via crypto import. Normalize to `{crv,kty,x,y}` and use RFC 7638 SHA-256 thumbprint. Key must differ from previous session and device key; reject reused session key within family (DB unique fingerprint). Browser generates non-exportable private CryptoKeys and persists them in IndexedDB; public key exported and verified. Do not derive session keys from device key. Keep pending session private key until commit response; old key deleted after metadata/key reconciliation, not before success. Key loss -> fresh login, not insecure fallback.
+
+## 2. Cookies
+
+| Cookie | Value | Attributes |
+|---|---|---|
+| `__Host-HASSP-AT` | AT | Secure; HttpOnly; SameSite=Strict; Path=/; no Domain; Max-Age bounded to access expiry |
+| `__Host-HASSP-RT` | RT | same attributes; Max-Age bounded to original hard expiry |
+| `__Host-TRAD-SID` | baseline 32-byte random base64url token | same attributes; Max-Age bounded to hard expiry; idle enforced server-side |
+| `__Host-HASSP-WS` | opaque membership token | same attributes; workspace lifetime bounded |
+| `__Host-HASSP-LT` | opaque pending login transaction token | same attributes; 180s default maximum; server expiry; clear on completion/cancel |
+
+Cookie path `/` required by `__Host-`; RT may travel on normal requests but those routes MUST ignore it as access authority. Accept exactly one occurrence of expected cookie name; ambiguous duplicate -> reject. Reject wrong prefix/type. Clear cookies using identical name/path/secure attributes and Max-Age=0; don't clear workspace on normal bank logout. Set `Cache-Control: no-store` on auth, API and sensitive responses. Never put credentials in URL, JS storage, JSON response, logs or diagnostics; cookie issuance is Set-Cookie only. Nonsecret SID, credential IDs, generation and deadlines returned in metadata after authentication. RT expiry during active session is hard deadline; dormant recovery deadline is separate, so long RT never grants silent post-idle access.
+
+## 3. Signed request format (exact)
+
+Header `X-HASSP-Proof` = `base64url(UTF8(JCS(payload))) + '.' + base64url(signature)`; signature is exactly 64-byte IEEE P1363 r||s ECDSA P-256 SHA-256. Sign canonical bytes, NOT base64 text, using WebCrypto ECDSA SHA-256. `JCS` means RFC 8785 canonical JSON via vetted compatible implementation. Strict schema, reject extra/missing fields, invalid types, noncanonical payload bytes, duplicate JSON keys (canonical byte comparison rejects duplicates), invalid encoding, signature length, overlong header (e.g. max 4096 bytes). No algorithm negotiation. Proof payload:
+
+```json
+{"v":1,"purpose":"ACCESS","sid":"uuid","gen":1,"cid":"uuid","method":"POST","origin":"https://hassp.localhost","target":"/api/v1/banking/hassp/transfer/prepare","bodyHash":"base64url-sha256","iat":1796220000,"rid":"uuid"}
+```
+
+Fields: `v` integer 1; `purpose` allowlisted by route; `sid`, `cid`, `rid` canonical lowercase UUIDv4; `gen` positive safe integer; `method` uppercase exact HTTP method; `origin` exact configured serialized origin (no trailing slash); `target` exact raw origin-form path including query as sent, no fragment; `bodyHash` SHA-256 of actual request body bytes, base64url; `iat` integer UNIX seconds. For GET/empty request use SHA-256 of zero bytes. Client constructs `URL` on expected origin, signs its final pathname+search and sends exactly that URL; no cross-origin or redirects (`redirect:'error'`). For body create bytes once (UTF-8 JSON); hash and send same bytes, do not reserialize. Server captures raw bytes before JSON parse and validates size/content type. Reject unsupported encodings, ambiguous request targets/absolute-form/invalid percent escapes/backslashes/dot-segment path normalization and duplicate security headers; proxy preserves target, no rewrite except same-origin route forwarding. Explicit test for query encoding/order, empty body and modified bytes. Do not trust reconstructed query objects or forwarded URL. Default max JSON 64 KiB; stricter where sensible.
+
+Freshness: server `nowSeconds - 15 <= iat <= nowSeconds + 5`. Replay ledger unique `(generation_id,rid)` for both session and device proof purposes; keep rows until `iat+15+5` seconds has passed (use at least 60s retention from acceptance, cleanup strictly later). Signature is validated before inserting proof ID; replay uniqueness atomic. If transaction rollback occurs before any effect, retry with a fresh proof; never automatically resubmit non-idempotent action. A captured full valid signed request could race its original; first accepted wins, not a guarantee against live compromised browser/proxy. TLS and binding to exact operation plus idempotency reduce risk. Do not use signature bytes as replay ID (ECDSA signatures may vary).
+
+### Route proof purposes and key selection
+
+| Purpose | Cookie | Signing key | State / use |
+|---|---|---|---|
+| ACCESS | AT | current session | ACTIVE, banking and authorized context |
+| ACTIVITY | AT | current session | ACTIVE, explicit user interaction only |
+| CONTROL | RT | device | status and logout (non-banking); metadata and deadlines only |
+| RENEW_START / RENEW_COMPLETE | RT | current session | ACTIVE before idle/hard expiry; RT and challenge bound |
+| RECOVER_START / RECOVER_COMPLETE | RT | device | DORMANT or matching pending recovery |
+| UNLOCK_START / UNLOCK_COMPLETE | RT | device | LOCKED or matching pending unlock |
+| STEP_UP_START / STEP_UP_COMPLETE | AT | current session | ACTIVE, operation bound |
+
+Every proof binds `sid`, `gen`, `cid` to actual cookie record; verifier resolves hash -> record -> family/current generation, chooses expected key and compares IDs. Device proof on RT proves registered browser, not human presence. No request can use alternate purpose/key/cookie. `CONTROL` may work with valid current RT in ACTIVE/DORMANT/LOCKED/RECOVERING, never returns bank data. Logout accepts device-signed CONTROL even if dormant; cookie invalid -> clear locally with generic response; server cannot claim revocation without verified family. Monitor uses independent workspace controller membership, not RT. On active status with valid RT/device proof return current AT metadata even if AT is expired (no token value), so SDK can renew; use RT metadata persisted after login. If response lost and RT rotated, cannot bootstrap from stale RT; fail closed and login. Store nonsecret metadata in IndexedDB with keys, not tokens.
+
+## 4. Server state machine and time
+
+```mermaid
+stateDiagram-v2
+ [*] --> INITIAL: password verified; pending login only
+ INITIAL --> ACTIVE: key possession + WebAuthn verified
+ ACTIVE --> DORMANT: idle deadline reached
+ ACTIVE --> LOCKED: authenticated risk policy
+ DORMANT --> RECOVERING: verified start
+ LOCKED --> RECOVERING: verified unlock start
+ RECOVERING --> ACTIVE: verified completion and generation commit
+ RECOVERING --> DORMANT: recovery challenge expires/fails safely
+ RECOVERING --> LOCKED: unlock challenge expires or policy requires
+ ACTIVE --> TERMINATED: logout / hard expiry / compromise
+ DORMANT --> TERMINATED: recovery deadline / hard expiry / logout
+ LOCKED --> TERMINATED: bounded lock deadline / hard expiry / logout
+ RECOVERING --> TERMINATED: deadline / logout / compromise
+ TERMINATED --> [*]
+```
+
+`INITIAL` only pending login transaction, not a family DB state. `RECOVERING` may be a derived logical state with `pending_purpose` and challenge reference; family records `RECOVERING` with `prior_state` DORMANT/LOCKED, rollback to prior after challenge expiration; no protected access. Under family row lock normalize time state before every auth/control/renew/recovery decision: workspace/user/device revocation and hard expiry first; then pending challenge expiry; then idle transition; then dormant/locked recovery deadline. `now >= deadline` means expired. On idle: `recovery_deadline = min(idle_deadline+300s, absolute_expires_at)`, not detection time; revoke/expire current AT immediately if still marked active; RT and old generation/device retained only for control/recovery. On lock: `recovery_deadline=min(lock_time+300s, hard deadline)` and revoke AT. Do not extend when challenge retried. If idle and recovery deadline already elapsed, terminate directly. Terminate revokes all active credentials/generation and outstanding challenges. Background cleanup optional; auth correctness cannot depend on job execution. Persist normalized transitions with events even when access rejected (avoid rolling them back by throwing after changes).
+
+Demo defaults: idle 60s, AT 120s, recovery window 300s, absolute 900s, challenge 30s, proof 15s + future skew 5s. Server clock authoritative. Only explicit signed activity and successful interactive banking actions update `last_activity_at`/idle deadline `min(now+60,absolute)`. Passive status, monitor, timer, background polling, renewal, failed requests do not count. Client sends throttled ACTIVITY on actual pointer/keyboard interaction while visible (e.g. max every 15s); not a reliable proof of human activity, documented. Hard expiry unchanged even after recovery. Demo timing not banking advice. Renewal often not needed before idle due to 60/120 defaults; test it while active via user activity.
+
+## 5. Login and WebAuthn enrollment
+
+1. Workspace membership checked. `POST login/start` verifies dummy username/password (Argon2id, generic failure, rate limits), creates hashed LT and pending login transaction scoped to workspace/user, 180s max. Browser generates/persists device key (reuse known key for this user/workspace if present) and fresh session key, sends public JWKs in `POST login/keys` with LT. Server validates keys; creates login challenge plus a WebAuthn registration/authentication options challenge. If account has no enrolled authenticator, registration is allowed ONLY after password verification and fresh pending transaction, under user lock on completion. Otherwise require enrolled authenticator authentication with UV; do not allow password-only enrollment of replacement. Registration options use configured RP ID/origin, opaque stable user handle, `userVerification:'required'`, attestation none, supported algorithms library defaults, no mandatory hardware attestation. Verify UV, UP, challenge, RP ID hash, origin, credential ownership, library validation. Real device may need platform authenticator/PIN setup. If lost authenticator, create/reset dummy workspace or use full documented admin-free reset; no insecure fallback.
+2. Bind login challenge to LT transaction ID, workspace, user, device and session public key thumbprints, WebAuthn challenge hash, expected origin and expiration. Browser signs JCS operation message (section 6) with device private key AND new session private key. `login/complete` submits both signatures and actual WebAuthn response. Server verifies proofs and authenticator response, consumes challenge under transaction, inserts/validates device registry, creates family (hard deadline = now+900s), generation 1, fresh AT and RT, context default, audit events. Existing device key can be reused only if ownership and status match; revoked fingerprint cannot silently re-enroll. Authenticator registration insert race guarded; require re-login if concurrent enrollment won. Clear LT after commit, send AT/RT and metadata only after commit. Login starts new family; previous same-browser active family for same user should be terminated on successful new login to avoid orphaned credentials. No plaintext password in pending state.
+3. Login transaction/challenge can expire while user interacts; fail closed, restart as needed. Initial key/UV verification before issuing access. Do not permit unauthenticated general-purpose WebAuthn options endpoints. Baseline password login separately described in API; its step-up is fresh password verification for exact transfer, not a weaker bypass for HASSP.
+
+## 6. Operation challenge message and user verification binding
+
+All login, renewal, recovery, unlock and step-up use one-time server challenge plus JCS domain-separated message. Server constructs exact message from its stored immutable binding context (not from untrusted complete body):
+
+```json
+{"v":1,"purpose":"RECOVERY","loginId":null,"challengeId":"uuid","challenge":"base64url-32-bytes","workspaceId":"uuid","userId":"uuid","familyId":"uuid","sid":"uuid","gen":2,"cid":"uuid","deviceKeyThumb":"base64url","newSessionKeyThumb":"base64url","operationHash":null,"webAuthnChallengeHash":"base64url","origin":"https://hassp.localhost","expiresAt":1796220030}
+```
+
+All fields present; nullable values only where defined. LOGIN uses familyId/sid/gen/cid null and `loginId` UUID; every other purpose has `loginId:null`. RENEWAL uses current RT cid; newSessionKeyThumb null; webAuthnChallengeHash null; operationHash null. RECOVERY/UNLOCK use RT cid, new session key thumb and WebAuthn challenge hash required. STEP_UP uses AT cid and operationHash = SHA-256(JCS(transfer intent)) and fresh session key thumb if privilege elevation rotates. LOGIN, RECOVERY, UNLOCK, STEP_UP include UV. All include device thumb and origin. Challenge and WebAuthn challenges each CSPRNG; store SHA-256 hashes (not raw), server can validate client-supplied raw challenge or library response against hash; for library expectedChallenge use exact canonical value returned by client only after matching stored hash (or encrypted/short-lived stored challenge if library needs exact value, document). No generic reusable “UV passed” flag. Store exact operation context including expected RP/origin, credential allowlist, expiry, thumbprints and generation. Require WebAuthn `userVerification=required` and library's `requireUserVerification:true` plus expected challenge, origin, RP ID, verified result and UV flag as applicable; update counter with library guidance and record backup state. Synced passkey counter anomalies alone are not proof of compromise; if library rejects, fail closed, document. Do not override validation. Use operation-bound signature(s) distinct from HTTP header proof: `base64url(P1363 signature over UTF8(JCS(message)))`; login/recovery/unlock and step-up regeneration require both device and fresh session-key possession signatures, renewal session-key signature; complete endpoint also requires corresponding header proof except login (LT + operation signatures). Header proof covers exact JSON body including submitted operation proofs/WebAuthn result. Validate challenge hash, message reconstruction, context, key possession, and authenticator verification BEFORE effects; recheck all mutable state in transaction. Consume challenge only in successful transaction (invalid attempts rate-limited; expiration/attempt cap invalidates outstanding challenge). Rejected invalid evidence must not allow unauthenticated remote family lockout.
+
+## 7. RSR recovery and unlock (normative)
+
+1. Browser uses RT/device CONTROL to get minimal state. User explicitly presses Resume; SDK generates fresh non-exportable session key and pending metadata. `recovery/start` with device-signed header and new public JWK; only DORMANT, valid RT, same workspace, registered device, not expired, risk allows recovery. Locked uses `/unlock/start`. Create challenge and WebAuthn options scoped to exact new key. Persist one pending challenge per family/purpose; duplicate start returns conflict or replaces only expired challenge under lock. No unauthorized user info. Mark RECOVERING; keep prior state and deadline. Start must not alter deadline or issue any access.
+2. WebAuthn authenticator verifies user; browser signs operation message with existing device key and proposed session key, sends response, challenge and both signatures to `complete`, signed RT/device header. New key thumb equals start. Server verifies strict proof, challenge, UV, risk and binding.
+3. Transaction lock order: workspace/user/device checks; lock family; recheck state, current gen/RT, deadlines, revocation, challenge unused, WebAuthn credential current, replay ID. Consume challenge with conditional update; insert request ID; revoke old AT/RT and generation; invalidate other outstanding challenges/step-up; create new SID, generation n+1, session key and both fresh credentials; set ACTIVE, reset idle deadline only, preserve hard expiry; recovery_count++, last_verified_at; append audit rows. Commit then issue cookies + metadata; restore allowlisted safe context. Failure rolls back all regeneration effects. At most one concurrent completion; no two active generations. Locked-session recovery same rotation, policy may require fresh login if critical.
+4. Old keys/AT/RT/IDs/proofs rejected; browser activates pending key, deletes prior key when confirmed; nonsecret metadata updated. If commit succeeded but HTTP response lost/partial cookie delivery, use valid new RT/device CONTROL only if browser has new metadata/key or controlled reconciliation can bind it; default no recovery of unknown rotated token/metadata, clear local auth and fresh login. Never restore old generation as workaround. If response fails before commit, allow challenge retry only while valid and explicitly user initiated; fresh request proof required. No automatic transfer retry.
+
+## 8. Active renewal, step-up and logout
+
+AT-only renewal: while ACTIVE before idle/hard expiry, SDK near/after AT expiry uses RT/current session key on `renew/start`, receives one-time challenge, then `renew/complete` with operation signature and signed header. No UV because no idle/lock transition. Lock family and recheck, consume challenge, rotate AT only (new token hash and public cid; old AT invalid), retain SID/gen/RT/session key, idle deadline unchanged, cap expiry to hard deadline. At most one concurrent renewal; reject stale AT proofs. Browser coordinates with Web Locks where supported; BroadcastChannel publishes metadata change only. If old AT arrives after rotation, status via RT reconciles; at most one safe GET retry with fresh proof; no stale writes. Server correctness independent of coordination. If no Web Locks, serialize per tab and use DB conflicts/status reconciliation; fail closed if metadata cannot sync.
+
+Step-up: `transfer/prepare` validates destination/amount and creates immutable transfer intent scoped to family/gen/user/workspace, 120s max, idempotency key. `step-up/start` requires AT/session proof, exact intent and new session public key; issue operation-bound UV challenge. `step-up/complete` verifies current AT/session proof, both device/new key operation signatures and UV; full regeneration as in RSR (new gen/SID/AT/RT/key, hard expiry unchanged). Because privilege elevation rotates, grant a one-use server-side authorization for that same intent bound to NEW generation and user, short TTL (<=60s, <=hard expiry); no broad elevated role. Rebind only authorized intent; invalidate others. On `transfer/confirm` with NEW AT/session proof, atomically consume grant and intent, apply dummy transaction with unique idempotency key. Never execute payment during recovery or step-up completion. No amount/destination change after prepare. Sensitive grant invalidated on dormancy, lock, expiry, logout or another regeneration. Baseline step-up uses password verification tied to intent, one-use grant, no HASSP rotation; same dummy operation and idle/hard limits. Step-up is user friction comparison variable; report method difference. For scope there is no other privilege elevation path.
+
+Logout: valid RT/device CONTROL or valid AT/ACCESS (route explicitly accepts either with matching purpose; default SDK RT) terminates family, revokes credentials/challenges/grants and clears auth cookies. Termination irreversible. Hard expiry, workspace/user/device revocation and confirmed compromise also terminate. Device compromise revokes device registration and associated families under ordered locks. Never revoke solely because a stranger sends malformed proof or replay; reject and log redacted. No universal “remember me” or renewal beyond hard expiry.
+
+## 9. Risk policy (initial demo rules)
+
+Scores 0–100, server-derived, explainable. On verified request/recovery compare last verified coarse IP signal (+10) and UA change (+15); unusual rate of valid signed requests (+20); repeated verified recovery failures (+30, bounded window). Use baseline reset/decay (e.g. recalculate from recent 5-min events, do not accumulate indefinitely). Never treat unsigned/invalid proof as trusted family evidence; rate-limit by workspace/IP and generic logs. 0–19 LOW allow; 20–49 MEDIUM require UV for recovery anyway and for sensitive ops always; optionally require step-up/restrict specific nonessential routes based on documented policy, no silent trust escalation; 50–79 HIGH lock family and require UV unlock; 80–100 CRITICAL require full login/terminate only with strong authenticated evidence or explicit administrative revocation, otherwise lock and record reason. Invalid signatures/replay/expired/revoked credentials always reject independently of risk. IP change alone no logout. Successful UV may clear transient risk signals only per documented rule, not hard revocation; recalculate and reject if strong compromise evidence remains. Test actual rules with injected server-side context; no client-supplied score or public endpoint to set risk. Risk weights unvalidated educational heuristics, not production fraud detection.

@@ -1,0 +1,39 @@
+{
+  "name": "hassp-final",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.25.1",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @hassp/server dev",
+    "dev:client": "pnpm --filter @hassp/client dev",
+    "build": "pnpm --filter @hassp/protocol build && pnpm --filter @hassp/client-sdk build && pnpm --filter @hassp/client build && pnpm --filter @hassp/server build",
+    "start": "node apps/server/dist/server.js",
+    "lint": "eslint .",
+    "format:check": "prettier --check \"**/*.{ts,tsx,js,mjs,json,md}\"",
+    "typecheck": "pnpm -r typecheck",
+    "db:migrate": "pnpm --filter @hassp/server db:migrate",
+    "db:seed:test": "pnpm --filter @hassp/server db:seed:test",
+    "test": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration",
+    "test:security": "vitest run tests/security",
+    "test:e2e": "playwright test",
+    "test:performance": "tsx tests/performance/run-benchmarks.ts",
+    "demo:smoke": "tsx scripts/demo-smoke.ts"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@playwright/test": "1.65.2",
+    "@types/node": "24.19.4",
+    "eslint": "10.16.0",
+    "playwright": "1.65.2",
+    "prettier": "3.10.2",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.74.0",
+    "vitest": "5.1.2"
+  }
+}

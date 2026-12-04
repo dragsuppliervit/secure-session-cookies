@@ -1,0 +1,12 @@
+{
+	auto_https disable_redirects
+}
+
+{$CADDY_SITE:hassp.localhost:8443} {
+	tls internal
+	reverse_proxy app:3000 {
+		header_up Host {http.request.host}
+		header_up X-Forwarded-Proto {http.request.scheme}
+		header_up X-Forwarded-For {http.request.remote.host}
+	}
+}
